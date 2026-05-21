@@ -2,7 +2,6 @@
 # TypeFlow - 智能文本处理工作台 + 免费资源库
 # 支持身份：老师、博主、翻译、考生
 # 内置 Project Gutenberg / Open Library / DOAJ 检索，Gutenberg 可一键导入全文
-# 从系统环境变量读取 API Key（适用于 Render）
 
 import streamlit as st
 import requests
@@ -114,21 +113,49 @@ def load_gutenberg_catalog():
             conn.close()
             return 0
 
-# ---------- 安全 JSON 解析 ----------
+# ---------- 安全 JSON 解析（修复版）----------
 def safe_parse_json(raw: str) -> Dict[str, Any]:
+    """从 LLM 返回的字符串中提取 JSON，确保返回字典"""
+    # 去除可能的 markdown 标记
     raw = re.sub(r'```json\s*', '', raw)
     raw = re.sub(r'```\s*', '', raw)
+    # 提取第一个 { 到最后一个 } 之间的内容
     match = re.search(r'(\{.*\})', raw, re.DOTALL)
     if not match:
-        raise ValueError("未找到有效的 JSON 对象")
+        # 如果没有找到 JSON 对象，返回一个默认错误字典
+        return {
+            "text_type": "未知",
+            "reasoning": "无法解析 AI 返回的 JSON",
+            "result": {"output": "AI 返回了无效的格式，请重试。"}
+        }
     json_str = match.group(1)
     try:
-        return json.loads(json_str)
+        parsed = json.loads(json_str)
+        # 确保 parsed 是字典
+        if not isinstance(parsed, dict):
+            return {
+                "text_type": "未知",
+                "reasoning": "解析结果不是字典",
+                "result": {"output": "AI 返回了非字典格式，请重试。"}
+            }
+        return parsed
     except json.JSONDecodeError:
+        # 尝试修复常见问题
         json_str = re.sub(r',\s*}', '}', json_str)
         json_str = re.sub(r',\s*]', ']', json_str)
         json_str = json_str.replace("'", '"')
-        return json.loads(json_str)
+        try:
+            parsed = json.loads(json_str)
+            if isinstance(parsed, dict):
+                return parsed
+            else:
+                raise ValueError("Not a dict")
+        except:
+            return {
+                "text_type": "未知",
+                "reasoning": "JSON 解析失败",
+                "result": {"output": "AI 返回的 JSON 格式错误，请重试。"}
+            }
 
 # ---------- 调用 DeepSeek API（带重试）----------
 def call_llm_with_retry(
@@ -138,10 +165,16 @@ def call_llm_with_retry(
     max_tokens: int = 2500,
     retries: int = 2
 ) -> str:
-    # 从系统环境变量读取 API Key（Render 配置）
+    # 从环境变量读取 API Key（Render / Streamlit Cloud 都可用）
     api_key = os.environ.get("DEEPSEEK_API_KEY")
     if not api_key:
-        st.error("❌ 缺少 API Key，请在 Render 环境变量中设置 DEEPSEEK_API_KEY")
+        # 尝试从 st.secrets 读取（兼容性）
+        try:
+            api_key = st.secrets.get("DEEPSEEK_API_KEY")
+        except:
+            pass
+    if not api_key:
+        st.error("❌ 缺少 API Key，请在环境变量或 Secrets 中设置 DEEPSEEK_API_KEY")
         st.stop()
     
     url = "https://api.deepseek.com/v1/chat/completions"
@@ -237,6 +270,11 @@ def process_text(text: str, role: str) -> Dict[str, Any]:
     try:
         raw_json = call_llm_with_retry(system_prompt, user_prompt)
         parsed = safe_parse_json(raw_json)
+        # 确保 parsed 是字典，并且有必要的字段
+        if not isinstance(parsed, dict):
+            raise ValueError("Parsed result is not a dict")
+        # 设置默认值
+        parsed.setdefault("text_type", "未知")
         parsed.setdefault("reasoning", "AI 未提供判断依据")
         parsed.setdefault("result", {}).setdefault("output", "生成失败，请重试。")
         return parsed
@@ -244,7 +282,7 @@ def process_text(text: str, role: str) -> Dict[str, Any]:
         st.error(f"处理失败: {str(e)}")
         return {
             "text_type": "Error",
-            "reasoning": "调用出错",
+            "reasoning": f"调用出错: {str(e)}",
             "result": {"output": f"⚠️ 处理过程中出现错误：{str(e)}。请稍后重试或缩短文本长度。"}
         }
 
